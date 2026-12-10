@@ -70,7 +70,7 @@ export function AdminApp() {
       <main>
         {error && <p className="form-error">{error}</p>}
         {pathname === "/admin" && <Overview desk={desk} />}
-        {pathname === "/admin/pieces" && <PieceList desk={desk} />}
+        {pathname === "/admin/pieces" && <PieceList desk={desk} onReload={reload} />}
         {pieceId === "new" && <PieceForm key="new" desk={desk} product={null} onReload={reload} onSaved={async (id) => { await reload(); go(`/admin/pieces/${id}`); }} />}
         {pieceId && pieceId !== "new" && <PieceEditor id={pieceId} desk={desk} onReload={reload} />}
         {pathname === "/admin/categories" && <CategoryDesk desk={desk} onChange={reload} />}
@@ -137,12 +137,47 @@ function Overview({ desk }: { desk: DeskPayload }) {
   );
 }
 
-function PieceList({ desk }: { desk: DeskPayload }) {
+function stockMemoryKey(id: string) {
+  return `amber-kept-stock:${id}`;
+}
+
+function rememberStock(id: string, stock: number) {
+  if (stock < 1) return;
+  try {
+    sessionStorage.setItem(stockMemoryKey(id), String(stock));
+  } catch {
+    /* Private browsing can block storage. The count field still shows 8. */
+  }
+}
+
+function recallStock(id: string) {
+  try {
+    const value = Number(sessionStorage.getItem(stockMemoryKey(id)));
+    if (Number.isFinite(value) && value > 0) return value;
+  } catch {
+    /* Private browsing can block storage. */
+  }
+  return 8;
+}
+
+function PieceList({ desk, onReload }: { desk: DeskPayload; onReload: () => Promise<void> }) {
   const [query, setQuery] = useState("");
+  const [busyId, setBusyId] = useState("");
   const needle = query.trim().toLowerCase();
   const products = needle
     ? desk.products.filter((product) => [product.name, product.categoryName, product.sizes, ...product.tags.map((tag) => tag.name)].join(" ").toLowerCase().includes(needle))
     : desk.products;
+
+  async function setStock(product: Product, stock: number) {
+    setBusyId(product.id);
+    try {
+      await savePieceStock(product, stock);
+      await onReload();
+    } finally {
+      setBusyId("");
+    }
+  }
+
   return (
     <section className="desk-page">
       <div className="row-head">
@@ -155,21 +190,67 @@ function PieceList({ desk }: { desk: DeskPayload }) {
       <input className="desk-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Find a piece, cut, or tag" />
       <div className="table">
         <div className="table-head piece-head"><span /><span>Piece</span><span>Price</span><span>Stock</span></div>
-        {products.map((product) => (
-          <Link key={product.id} href={`/admin/pieces/${product.id}`} className="table-row">
-            {product.images[0] ? <img src={mediaUrl(product.images[0].key)} alt="" /> : <span className="ph" />}
-            <span>
-              <strong>{product.name}</strong>
-              <small>{product.categoryName || "No category"} · {product.tags.map((tag) => tag.name).join(", ") || "No tags"}</small>
-            </span>
-            <span>{formatMoney(product.priceCents)}{product.onSale ? " · Sale" : ""}</span>
-            <span className={product.published ? "pill live" : "pill hidden"}>{product.published ? `${product.stock} in stock` : "Hidden"}</span>
-          </Link>
-        ))}
+        {products.map((product) => {
+          const soldOut = product.stock < 1;
+          return (
+            <div key={product.id} className="table-row">
+              <Link href={`/admin/pieces/${product.id}`} className="row-link">
+                {product.images[0] ? <img src={mediaUrl(product.images[0].key)} alt="" /> : <span className="ph" />}
+                <span>
+                  <strong>{product.name}</strong>
+                  <small>{product.categoryName || "No category"} · {product.tags.map((tag) => tag.name).join(", ") || "No tags"}</small>
+                </span>
+                <span>{formatMoney(product.priceCents)}{product.onSale ? " · Sale" : ""}</span>
+              </Link>
+              <span className="stock-cell">
+                <span className={!product.published ? "pill hidden" : soldOut ? "pill cancelled" : "pill live"}>
+                  {!product.published ? "Hidden" : soldOut ? "Out of stock" : `${product.stock} in stock`}
+                </span>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={busyId === product.id}
+                  onClick={() => {
+                    if (soldOut) {
+                      void setStock(product, recallStock(product.id));
+                      return;
+                    }
+                    rememberStock(product.id, product.stock);
+                    void setStock(product, 0);
+                  }}
+                >
+                  {soldOut ? "Put back" : "Out of stock"}
+                </button>
+              </span>
+            </div>
+          );
+        })}
         {products.length === 0 && <p className="empty">No pieces match.</p>}
       </div>
     </section>
   );
+}
+
+function savePieceStock(product: Product, stock: number) {
+  return api(`/api/admin/products/${product.id}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      name: product.name,
+      slug: product.slug,
+      summary: product.summary,
+      description: product.description,
+      priceCents: product.priceCents,
+      compareAtCents: product.compareAtCents,
+      onSale: product.onSale,
+      published: product.published,
+      stock,
+      sizes: product.sizes,
+      sortOrder: product.sortOrder,
+      categoryId: product.categoryId || "",
+      tagIds: product.tags.map((tag) => tag.id),
+      images: product.images.map((image) => ({ id: image.id, alt: image.alt, color: image.color })),
+    }),
+  });
 }
 
 function PieceEditor({ id, desk, onReload }: { id: string; desk: DeskPayload; onReload: () => Promise<void> }) {
@@ -186,6 +267,9 @@ function PieceForm({ desk, product, onSaved, onReload }: { desk: DeskPayload; pr
   const [tagName, setTagName] = useState("");
   const [tags, setTags] = useState(product?.tags.map((tag) => tag.id) || []);
   const [sizes, setSizes] = useState(product?.sizes || LETTER_SIZES);
+  const [stock, setStock] = useState(product?.stock ?? 8);
+  const [keptStock, setKeptStock] = useState(product && product.stock > 0 ? product.stock : product ? recallStock(product.id) : 8);
+  const outOfStock = stock < 1;
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -204,7 +288,7 @@ function PieceForm({ desk, product, onSaved, onReload }: { desk: DeskPayload; pr
       compareAtCents: toCents(String(form.get("compare") || "")),
       onSale: form.get("onSale") === "on",
       published: form.get("published") === "on",
-      stock: Number(form.get("stock") || 0),
+      stock,
       sizes: String(form.get("sizes") || ""),
       sortOrder: Number(form.get("sortOrder") || 0),
       categoryId: String(form.get("categoryId") || ""),
@@ -258,9 +342,28 @@ function PieceForm({ desk, product, onSaved, onReload }: { desk: DeskPayload; pr
             <label>Was USD<input name="compare" defaultValue={dollars(product?.compareAtCents ?? null)} inputMode="decimal" placeholder="Optional" /></label>
           </div>
           <div className="split">
-            <label>Stock<input name="stock" type="number" min={0} defaultValue={product?.stock ?? 8} /></label>
+            <label>Stock<input name="stock" type="number" min={0} value={stock} disabled={outOfStock} onChange={(event) => setStock(Math.max(0, Number(event.target.value) || 0))} /></label>
             <label>Sort<input name="sortOrder" type="number" defaultValue={product?.sortOrder ?? 0} /></label>
           </div>
+          <label className="choice">
+            <input
+              type="checkbox"
+              checked={outOfStock}
+              onChange={(event) => {
+                if (event.target.checked) {
+                  if (stock > 0) {
+                    setKeptStock(stock);
+                    if (product) rememberStock(product.id, stock);
+                  }
+                  setStock(0);
+                } else {
+                  setStock(keptStock > 0 ? keptStock : 8);
+                }
+              }}
+            />
+            Out of stock
+          </label>
+          <p className="quiet">Out of stock stays on the shop with a sold-out mark, and customers cannot add it. Turning this off puts the last count back. Type another number before saving if you want a different count.</p>
           <label className="choice"><input type="checkbox" name="onSale" defaultChecked={product?.onSale ?? false} /> On the sale, under the logo</label>
           <label className="choice"><input type="checkbox" name="published" defaultChecked={product?.published ?? true} /> Visible in the shop</label>
         </div>
