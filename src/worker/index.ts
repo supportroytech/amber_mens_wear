@@ -124,11 +124,33 @@ function sniffedType(bytes: Uint8Array): string | null {
   return null;
 }
 
-async function storeImage(env: Env, file: File, folder = "library"): Promise<{ key: string; contentType: string }> {
+const PHOTO_LIMIT = 250;
+
+async function photographCount(env: Env): Promise<number> {
+  let total = 0;
+  let cursor: string | undefined;
+  do {
+    const page = await env.MEDIA.list({ limit: 1000, cursor });
+    total += page.objects.length;
+    if (total >= PHOTO_LIMIT) return total;
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor);
+  return total;
+}
+
+async function storeImage(
+  env: Env,
+  file: File,
+  folder = "library",
+  options?: { replacing?: boolean },
+): Promise<{ key: string; contentType: string }> {
   if (file.size <= 0 || file.size > 6_000_000) throw new HttpError("Photographs must be under 6 MB.", 413);
   const bytes = new Uint8Array(await file.arrayBuffer());
   const contentType = sniffedType(bytes);
   if (!contentType) throw new HttpError("Use a JPEG, PNG, or WebP photograph.", 400);
+  if (!options?.replacing && (await photographCount(env)) >= PHOTO_LIMIT) {
+    throw new HttpError("Storage is full", 413);
+  }
   const ext = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : "jpg";
   const key = `${folder}/${crypto.randomUUID()}.${ext}`;
   await env.MEDIA.put(key, bytes, { httpMetadata: { contentType } });
@@ -380,7 +402,8 @@ api.post("/admin/categories/:id/image", async (c) => {
   const form = await c.req.formData();
   const file = form.get("file");
   if (!(file instanceof File)) throw new HttpError("Choose a photograph.", 400);
-  const stored = await storeImage(c.env, file, "categories");
+  const replacesOwnFile = Boolean(current.imageKey?.startsWith("categories/"));
+  const stored = await storeImage(c.env, file, "categories", { replacing: replacesOwnFile });
   await c.env.DB.prepare("UPDATE categories SET image_key = ? WHERE id = ?").bind(stored.key, id).run();
   if (current.imageKey?.startsWith("categories/") && current.imageKey !== stored.key) {
     await c.env.MEDIA.delete(current.imageKey);

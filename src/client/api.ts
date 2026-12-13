@@ -6,6 +6,10 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   headers.set("x-amber-admin", "1");
   const response = await fetch(path, { ...init, headers, credentials: "same-origin" });
   const payload = (await response.json().catch(() => ({}))) as { error?: string };
-  if (!response.ok) throw new Error(payload.error || "The house could not complete that.");
+  if (!response.ok) {
+    const message = payload.error || "The house could not complete that.";
+    if (message === "Storage is full") alert("Storage is full");
+    throw new Error(message);
+  }
   return payload as T;
 }

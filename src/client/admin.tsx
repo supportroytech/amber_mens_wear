@@ -870,9 +870,14 @@ function Library() {
           if (!(file instanceof File) || file.size === 0) return;
           const body = new FormData();
           body.set("file", file);
-          await api("/api/admin/media", { method: "POST", body });
-          form.reset();
-          load();
+          try {
+            await api("/api/admin/media", { method: "POST", body });
+            form.reset();
+            setError("");
+            load();
+          } catch (reason) {
+            setError(reason instanceof Error ? reason.message : "Storage is full");
+          }
         }}
       >
         <input name="file" type="file" accept="image/jpeg,image/png,image/webp" required />
